@@ -188,6 +188,10 @@ def _clean_tmdb_id(value) -> str | None:
     through this instead of a bare truthiness check."""
     if value in (None, "", 0, "0"):
         return None
+    # Also provider placeholder ids like 999999 (see vod_db.is_placeholder_tmdb_id)
+    # -- stored, they'd make unrelated titles look like the same TMDB title.
+    if vod_db.is_placeholder_tmdb_id(value):
+        return None
     return str(value)
 
 

@@ -2806,7 +2806,7 @@ async def delete_portal_account(account_id: int):
 
 @router.get("/categories/", dependencies=_GUARDS)
 async def list_categories(content_type: Optional[str] = None):
-    return vod_db.list_categories(content_type)
+    return vod_db.list_categories(content_type, with_counts=True)
 
 
 @router.post("/categories/", dependencies=_GUARDS)
@@ -3048,6 +3048,30 @@ async def list_tmdb_lookup_failures(content_type: Optional[str] = None):
     if content_type not in (None, "movie", "series"):
         raise HTTPException(400, detail="content_type must be 'movie' or 'series'")
     return vod_db.list_tmdb_lookup_failures(content_type)
+
+
+class ClearSuspectTmdbIdsRequest(BaseModel):
+    content_type: str  # movie | series
+    tmdb_ids: list[str]
+
+
+@router.get("/suspect-tmdb-ids/", dependencies=_GUARDS)
+async def list_suspect_tmdb_ids(content_type: Optional[str] = None):
+    """Placeholder-shaped TMDB ids (e.g. 999999) and ids shared by many
+    unrelated titles -- auto-merge refuses to trust these; this is the queue
+    to review and clear them."""
+    if content_type not in (None, "movie", "series"):
+        raise HTTPException(400, detail="content_type must be 'movie' or 'series'")
+    # Direct call (fast indexed query), like list_tmdb_lookup_failures -- avoids queueing behind
+    # the shared asyncio.to_thread executor when background jobs have it saturated.
+    return vod_db.list_suspect_tmdb_ids(content_type)
+
+
+@router.post("/suspect-tmdb-ids/clear/", dependencies=_GUARDS)
+async def clear_suspect_tmdb_ids(body: ClearSuspectTmdbIdsRequest):
+    if body.content_type not in ("movie", "series"):
+        raise HTTPException(400, detail="content_type must be 'movie' or 'series'")
+    return await asyncio.to_thread(vod_db.clear_suspect_tmdb_ids, body.content_type, body.tmdb_ids)
 
 
 @router.post("/tmdb-lookup-failures/bulk-resolve/", dependencies=_GUARDS, status_code=202)

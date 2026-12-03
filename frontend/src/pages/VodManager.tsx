@@ -1456,6 +1456,7 @@ interface Category {
   schedule_end_mmdd: string | null
   schedule_interval_seconds: number | null
   use_ai_evaluation: number
+  item_count?: number
 }
 
 const PROVIDER_TYPE_LABELS: Record<'xc' | 'plex' | 'emby' | 'jellyfin' | 'library' | 'dispatcharr_dvr', string> = {
@@ -5181,12 +5182,18 @@ function CategoriesModal({ contentType, categories, qc, onView, onClose }: {
   const [categoryShowFilter, setCategoryShowFilter] = useState<'all' | 'selected' | 'unselected'>('all')
   const [selectedCategoryIds, setSelectedCategoryIds] = useState<Set<number>>(new Set())
   const [categoryLastClickedIndex, setCategoryLastClickedIndex] = useState<number | null>(null)
+  const [categoryCountSort, setCategoryCountSort] = useState<'order' | 'most' | 'fewest'>('order')
+  const [categoryEmptyOnly, setCategoryEmptyOnly] = useState(false)
+  const emptyCategoryCount = categories.filter((c) => (c.item_count ?? 0) === 0).length
   const visibleCategories = categories.filter((c) => {
     if (categorySearch && !c.name.toLowerCase().includes(categorySearch.toLowerCase())) return false
     if (categoryShowFilter === 'selected' && !selectedCategoryIds.has(c.id)) return false
     if (categoryShowFilter === 'unselected' && selectedCategoryIds.has(c.id)) return false
+    if (categoryEmptyOnly && (c.item_count ?? 0) !== 0) return false
     return true
-  })
+  }).sort((a, b) => categoryCountSort === 'order' ? 0
+    : categoryCountSort === 'most' ? (b.item_count ?? 0) - (a.item_count ?? 0)
+    : (a.item_count ?? 0) - (b.item_count ?? 0))
   function toggleCategorySelected(id: number, index: number, shiftKey: boolean) {
     const willBeChecked = !selectedCategoryIds.has(id)
     const next = new Set(selectedCategoryIds)
@@ -5387,6 +5394,23 @@ function CategoriesModal({ contentType, categories, qc, onView, onClose }: {
                 ))}
               </div>
             </div>
+            <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
+              <span>{categories.length} categories · {emptyCategoryCount} empty</span>
+              <label className="flex items-center gap-1 cursor-pointer">
+                <input type="checkbox" checked={categoryEmptyOnly} onChange={(e) => setCategoryEmptyOnly(e.target.checked)} />
+                Empty only
+              </label>
+              <select
+                className={inputCls('w-28 text-[10px]')}
+                value={categoryCountSort}
+                onChange={(e) => setCategoryCountSort(e.target.value as 'order' | 'most' | 'fewest')}
+                title="Sort categories by how many titles they contain"
+              >
+                <option value="order">Sort: default order</option>
+                <option value="most">Sort: most titles</option>
+                <option value="fewest">Sort: fewest titles</option>
+              </select>
+            </div>
             <div className="flex items-center gap-1.5">
               <button
                 className="text-muted-foreground hover:text-foreground underline decoration-dotted"
@@ -5446,6 +5470,12 @@ function CategoriesModal({ contentType, categories, qc, onView, onClose }: {
                     if (v && v !== c.name) renameCategory.mutate({ id: c.id, name: v })
                   }}
                 />
+                <span
+                  className={`shrink-0 tabular-nums rounded px-1 text-[10px] ${(c.item_count ?? 0) === 0 ? 'bg-destructive/15 text-destructive' : 'bg-accent text-muted-foreground'}`}
+                  title={`${c.item_count ?? 0} ${contentType === 'movie' ? 'movie' : 'series'} in this category`}
+                >
+                  {(c.item_count ?? 0).toLocaleString()}
+                </span>
                 {!!c.is_smart && <span className="text-muted-foreground"> (smart)</span>}
                 {parseCategorySources(c).length > 0 && (
                   <span className="text-muted-foreground"> ({parseCategorySources(c).length} list source{parseCategorySources(c).length === 1 ? '' : 's'}{c.sync_mode === 'mirror' ? ', mirror' : ''})</span>
@@ -8232,6 +8262,22 @@ export default function VodManager({ activeTab, setActiveTab, dvrSubTab, setDvrS
   })
   const tmdbFailuresItems = (tmdbFailuresContentType === 'movie' ? tmdbFailuresQuery.data?.movies : tmdbFailuresQuery.data?.series) ?? []
   const tmdbFailuresBulkAi = useBulkAiJob('/vod/tmdb-lookup-failures/bulk-resolve/', '/vod/tmdb-lookup-failures/bulk-resolve/')
+  // ── Suspect TMDB IDs (placeholder like 999999, or one id on many unrelated titles) ──
+  type SuspectTmdbGroup = { tmdb_id: string; reason: 'placeholder' | 'many_unrelated_titles'; count: number; sample: { id: number; name: string; year: number | null }[] }
+  const suspectTmdbQuery = useQuery<{ movies: SuspectTmdbGroup[]; series: SuspectTmdbGroup[] }>({
+    queryKey: ['vod-suspect-tmdb-ids'],
+    queryFn:  () => api.get('/vod/suspect-tmdb-ids/').then((r) => r.data),
+    enabled: activeTab === 'metadata',
+  })
+  const clearSuspectTmdb = useMutation({
+    mutationFn: (v: { content_type: 'movie' | 'series'; tmdb_ids: string[] }) =>
+      api.post('/vod/suspect-tmdb-ids/clear/', v).then((r) => r.data as { cleared: number }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['vod-suspect-tmdb-ids'] })
+      qc.invalidateQueries({ queryKey: ['vod-movies'] })
+      qc.invalidateQueries({ queryKey: ['vod-series'] })
+    },
+  })
   useEffect(() => {
     if (tmdbFailuresBulkAi.job && !tmdbFailuresBulkAi.job.running) {
       setTmdbFailuresSelected(new Set())
@@ -10398,6 +10444,48 @@ export default function VodManager({ activeTab, setActiveTab, dvrSubTab, setDvrS
             )}
           </>
         )}
+      </SectionCard>
+      <SectionCard title="Suspect TMDB IDs" description="Placeholder IDs shared by unrelated titles." icon={<Search size={14} />}>
+        <p className="text-xs text-muted-foreground">
+          Some providers stamp one fake TMDB ID (like 999999) on hundreds of unrelated titles. Auto-merge ignores these IDs, so
+          nothing is merged on them. Clearing an ID removes it from every listed title so they can be re-matched normally.
+        </p>
+        {(['movie', 'series'] as const).map((ct) => {
+          const groups = (ct === 'movie' ? suspectTmdbQuery.data?.movies : suspectTmdbQuery.data?.series) ?? []
+          return (
+            <div key={ct} className="pt-2 space-y-1">
+              <div className="flex items-center gap-2 text-xs font-medium">
+                {ct === 'movie' ? 'Movies' : 'TV Shows'} <span className="text-muted-foreground">({groups.length} suspect ID{groups.length === 1 ? '' : 's'})</span>
+                {groups.length > 1 && (
+                  <Button size="sm" variant="outline" disabled={clearSuspectTmdb.isPending}
+                    onClick={() => { if (window.confirm(`Clear all ${groups.length} suspect TMDB IDs on ${ct === 'movie' ? 'movies' : 'TV shows'}?`)) clearSuspectTmdb.mutate({ content_type: ct, tmdb_ids: groups.map((g) => g.tmdb_id) }) }}>
+                    Clear all
+                  </Button>
+                )}
+              </div>
+              {groups.length === 0 && <p className="text-xs text-muted-foreground">None found.</p>}
+              <ul className="space-y-1 text-xs">
+                {groups.map((g) => (
+                  <li key={g.tmdb_id} className="flex items-start justify-between gap-2 border-b border-border pb-1">
+                    <span className="min-w-0">
+                      <span className="font-mono">{g.tmdb_id}</span>{' '}
+                      <span className="text-muted-foreground">
+                        — {g.count.toLocaleString()} title{g.count === 1 ? '' : 's'} · {g.reason === 'placeholder' ? 'placeholder ID' : 'many unrelated titles'}
+                      </span>
+                      <span className="block text-muted-foreground truncate">
+                        e.g. {g.sample.slice(0, 4).map((i) => i.name).join(', ')}{g.count > 4 ? '…' : ''}
+                      </span>
+                    </span>
+                    <Button size="sm" variant="outline" disabled={clearSuspectTmdb.isPending}
+                      onClick={() => { if (window.confirm(`Clear TMDB ID ${g.tmdb_id} from ${g.count} title(s)?`)) clearSuspectTmdb.mutate({ content_type: ct, tmdb_ids: [g.tmdb_id] }) }}>
+                      Clear ID
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )
+        })}
       </SectionCard>
       </>
       )}

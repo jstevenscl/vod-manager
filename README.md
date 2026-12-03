@@ -467,7 +467,9 @@ title with same-named catalog titles so you can merge, keep separate or archive
 in bulk, and **User Merge** applies a TMDB result only when exactly one candidate
 is found) alongside its
 sibling **Incorrect TMDB IDs** (a stored id TMDB itself now confirms is
-gone), and **Orphan Checker** (finds dead rows a provider deletion can
+gone), **Suspect TMDB IDs** (placeholder ids like 999999 that a provider
+stamped on many unrelated titles — never auto-merged, and clearable in one
+click), and **Orphan Checker** (finds dead rows a provider deletion can
 leave behind — a series whose only source provider no longer exists, or
 movies/episodes with zero sources at all).
 Every movie/series can also be manually renamed or have its year corrected

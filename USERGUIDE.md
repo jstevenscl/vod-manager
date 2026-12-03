@@ -2036,6 +2036,17 @@ enable/disable, schedule, and delete your own categories — separate from the
 provider-side Exclude Categories picker (§5), which controls what gets
 imported in the first place.
 
+- **Title counts** — every category shows how many titles are in it (a red
+  `0` badge means empty). Above the list, a summary reads *N categories · M
+  empty*; tick **Empty only** to list just the empty ones (handy for cleaning
+  up leftovers from a removed provider), or use the **Sort** menu to order by
+  most or fewest titles. Counts are distinct titles, so a title that is in a
+  category through two providers counts once.
+
+  ![Manage Categories with a title count on every category](docs/screenshots/category-counts.png)
+
+  ![Sorted by fewest titles: empty categories first](docs/screenshots/category-counts-sorted.png)
+
 - **Enable/disable** (power icon) is a soft on/off switch, not a delete: a
   disabled category stops being exported to Dispatcharr but keeps everything
   already in it, so a seasonal category (Halloween, Christmas) can be turned
@@ -2347,6 +2358,28 @@ bulk select with **Resolve selected with AI** — search TMDB and select the
 exact result to replace the bad id, same merge-if-it-already-exists
 behavior as everywhere else. Empty most of the time; a clean message says
 so when there's nothing currently flagged.
+
+### Suspect TMDB IDs
+
+Some providers stamp one fake TMDB id — `999999`, `0`, `-1` — on hundreds of
+unrelated titles. Because auto-merge and the Duplicate Finder join on TMDB
+id, a placeholder like that could otherwise fold every one of those titles
+into a single item. They no longer do: placeholder ids are ignored by
+auto-merge and by the Duplicate Finder, new imports drop a placeholder id
+instead of storing it, and an id shared by many clearly unrelated titles
+(8 or more different names spread over 3 or more years, or 20 or more
+names) is treated the same way. Real translations of one title (same id,
+different language) are not affected and still merge.
+
+This card, on the same Metadata Review page, lists every suspect id still in
+your catalog with the titles using it and why it was flagged. **Clear ID**
+removes the id from every listed title (and drops any failed-lookup entries
+for them) so they fall into the normal Metadata Review queue and can be
+matched properly; **Clear all** does the same for every suspect id at once.
+Only ids currently flagged can be cleared here — a real id is refused.
+Merges that already happened before this check existed are not undone.
+
+![Suspect TMDB IDs card](docs/screenshots/suspect-tmdb-ids.png)
 
 ### Orphan Checker
 

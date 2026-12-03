@@ -5259,6 +5259,19 @@ def find_duplicate_groups(content_type: str) -> list[dict]:
             f"SELECT id, name, year, tmdb_id, poster_url FROM {table} WHERE review_excluded=0"
         ).fetchall()
 
+        # Suspect/placeholder ids prove nothing -- treat as "no id" so they
+        # can't join or split clusters (rows still cluster on name+year).
+        _id_counts: dict[str, int] = {}
+        for r in rows:
+            if r["tmdb_id"]:
+                _id_counts[str(r["tmdb_id"])] = _id_counts.get(str(r["tmdb_id"]), 0) + 1
+        _suspect_ids = {
+            t for t, c in _id_counts.items()
+            if is_placeholder_tmdb_id(t)
+            or (c >= _SUSPECT_CLUSTER_MIN_DISTINCT_TITLES and is_suspect_tmdb_id(content_type, t, conn))
+        }
+        rows = [{**dict(r), "tmdb_id": None} if str(r["tmdb_id"] or "") in _suspect_ids else r for r in rows]
+
         match_quality_prefixes = get_duplicate_finder_quality_prefix_matching()
         by_name: dict[str, list[dict]] = {}
         for r in rows:
@@ -6572,7 +6585,7 @@ def lookup_title_year_index(index: dict[str, list[dict]], title: str, year: int 
     return dict(candidates[0])
 
 
-def list_categories(content_type: str | None = None, active_only: bool = False) -> list[dict]:
+def list_categories(content_type: str | None = None, active_only: bool = False, with_counts: bool = False) -> list[dict]:
     """active_only=True is for what actually gets exported to Dispatcharr
     (xc_server's get_vod_categories/get_series_categories) -- a disabled
     category (see set_category_active) still exists and is fully usable
@@ -6592,8 +6605,21 @@ def list_categories(content_type: str | None = None, active_only: bool = False) 
             where.append("is_active=1")
         clause = f"WHERE {' AND '.join(where)}" if where else ""
         rows = conn.execute(f"SELECT * FROM categories {clause} ORDER BY sort_order, name", params).fetchall()
+        result = [dict(r) for r in rows]
+        if with_counts:
+            # item_count = titles currently placed in the category (movies or
+            # series per the category's content_type) -- lets the UI show size
+            # at a glance and find empty categories.
+            counts: dict[int, int] = {}
+            for table, col in (("movie_category_placements", "movie_id"), ("series_category_placements", "series_id")):
+                for r in conn.execute(
+                    f"SELECT category_id, COUNT(DISTINCT {col}) c FROM {table} GROUP BY category_id"
+                ).fetchall():
+                    counts[r["category_id"]] = r["c"]
+            for c in result:
+                c["item_count"] = counts.get(c["id"], 0)
         conn.close()
-        return [dict(r) for r in rows]
+        return result
     finally:
         conn.close()
 
@@ -12613,6 +12639,146 @@ def apply_series_language_split() -> dict:
     return {"series_split": series_split, "rows_created": rows_created}
 
 
+# ── Placeholder / suspect TMDB IDs ───────────────────────────────────────────
+# Some providers stamp one fake id (e.g. "999999") on hundreds of unrelated
+# titles. tmdb_id equality is the auto-merge gate, so without a guard those
+# all collapse into a single row. Two layers: a pattern check for known
+# placeholder shapes (also applied at import, see vod_importer._clean_tmdb_id),
+# and a cluster check for ids shared by several UNRELATED titles (real
+# same-id clusters are one title in language/dub variants).
+# Real same-id clusters are one film/show under translated or re-punctuated
+# titles ("Thelma & Louise" / "Thelma y Louise" / "L'Immortale 4k" -- seen live,
+# 4+ distinct normalized names is NORMAL). A placeholder stamped across a
+# catalog looks different: many distinct names spread over several years.
+_SUSPECT_CLUSTER_MIN_DISTINCT_TITLES = 8
+_SUSPECT_CLUSTER_MIN_DISTINCT_YEARS = 3
+_SUSPECT_CLUSTER_HARD_TITLE_CAP = 20
+
+
+def _cluster_looks_unrelated(rows) -> bool:
+    """rows: iterable of (name, year). True when the rows sharing one tmdb_id
+    are too many unrelated titles to be translations of a single one."""
+    rows = list(rows)
+    if len(rows) < _SUSPECT_CLUSTER_MIN_DISTINCT_TITLES:
+        return False
+    keys = {_suspect_title_key(n) for n, _ in rows}
+    if len(keys) < _SUSPECT_CLUSTER_MIN_DISTINCT_TITLES:
+        return False
+    if len(keys) >= _SUSPECT_CLUSTER_HARD_TITLE_CAP:
+        return True
+    return len({y for _, y in rows if y}) >= _SUSPECT_CLUSTER_MIN_DISTINCT_YEARS
+
+
+def is_placeholder_tmdb_id(value) -> bool:
+    """True for sentinel-shaped ids no real TMDB title carries: empty/zero/
+    negative, or a run of 9s five or more long ("99999", "999999", ...)."""
+    v = str(value if value is not None else "").strip()
+    if v in ("", "0", "-1"):
+        return True
+    return len(v) >= 5 and set(v) == {"9"}
+
+
+def _suspect_title_key(name: str) -> str:
+    return _base_name_for_dedup(_strip_quality_lang_prefix_for_dedup(name or ""))
+
+
+def is_suspect_tmdb_id(content_type: str, tmdb_id, conn=None) -> str | None:
+    """Reason string if auto-merge must NOT trust this shared tmdb_id, else
+    None. 'placeholder' = sentinel pattern; 'many_unrelated_titles' = the rows
+    holding it carry too many distinct normalized titles across several years
+    to be translations of one title (see _cluster_looks_unrelated)."""
+    if tmdb_id is None or not str(tmdb_id).strip():
+        return None
+    if is_placeholder_tmdb_id(tmdb_id):
+        return "placeholder"
+    table = "movies" if content_type == "movie" else "series"
+    own = conn is None
+    if own:
+        conn = _connect()
+    try:
+        rows = [(r["name"], r["year"]) for r in conn.execute(
+            f"SELECT name, year FROM {table} WHERE tmdb_id=?", (str(tmdb_id),)).fetchall()]
+    finally:
+        if own:
+            conn.close()
+    return "many_unrelated_titles" if _cluster_looks_unrelated(rows) else None
+
+
+def list_suspect_tmdb_ids(content_type: str | None = None) -> dict:
+    """Review queue: every stored tmdb_id the auto-merge guard refuses to
+    trust, with its holders. Cleared via clear_suspect_tmdb_ids."""
+    conn = _connect()
+    try:
+        out: dict = {}
+        for ctype, table, key in (("movie", "movies", "movies"), ("series", "series", "series")):
+            if content_type not in (None, ctype):
+                continue
+            # Only pull candidate ids (placeholder-shaped, or shared by enough rows
+            # to possibly be unrelated) -- not the whole catalog.
+            cand = [r["tmdb_id"] for r in conn.execute(
+                f"""SELECT tmdb_id FROM {table}
+                    WHERE tmdb_id IS NOT NULL AND TRIM(tmdb_id) <> ''
+                    GROUP BY tmdb_id
+                    HAVING COUNT(*) >= ? OR tmdb_id IN ('0', '-1')
+                        OR (LENGTH(tmdb_id) >= 5 AND tmdb_id NOT GLOB '*[^9]*')""",
+                (_SUSPECT_CLUSTER_MIN_DISTINCT_TITLES,),
+            ).fetchall()]
+            by_id: dict[str, list[dict]] = {}
+            for i in range(0, len(cand), 500):
+                batch = cand[i:i + 500]
+                for r in conn.execute(
+                    f"SELECT id, name, year, tmdb_id FROM {table} "
+                    f"WHERE tmdb_id IN ({','.join('?' * len(batch))}) ORDER BY name", batch,
+                ).fetchall():
+                    by_id.setdefault(str(r["tmdb_id"]), []).append(dict(r))
+            groups = []
+            for tid, items in by_id.items():
+                if is_placeholder_tmdb_id(tid):
+                    reason = "placeholder"
+                elif _cluster_looks_unrelated((i["name"], i["year"]) for i in items):
+                    reason = "many_unrelated_titles"
+                else:
+                    continue
+                groups.append({
+                    "tmdb_id": tid, "reason": reason, "count": len(items),
+                    "sample": [{"id": i["id"], "name": i["name"], "year": i["year"]} for i in items[:8]],
+                })
+            groups.sort(key=lambda g: -g["count"])
+            out[key] = groups
+        return out
+    finally:
+        conn.close()
+
+
+def clear_suspect_tmdb_ids(content_type: str, tmdb_ids: list[str]) -> dict:
+    """Set tmdb_id=NULL on every row holding one of the given suspect ids so
+    they fall back to normal unmatched handling (TMDB auto-match / review).
+    Only ids currently flagged suspect are touched. Merges that already
+    happened can't be undone (see clear_tmdb_id)."""
+    table = "movies" if content_type == "movie" else "series"
+    wanted = {str(t) for t in tmdb_ids}
+    cleared = 0
+    with _WRITE_LOCK:
+        conn = _connect()
+        try:
+            for tid in wanted:
+                if not is_suspect_tmdb_id(content_type, tid, conn):
+                    continue
+                ids = [r["id"] for r in conn.execute(f"SELECT id FROM {table} WHERE tmdb_id=?", (tid,)).fetchall()]
+                conn.execute(f"UPDATE {table} SET tmdb_id=NULL, updated_at=? WHERE tmdb_id=?", (_now(), tid))
+                for i in range(0, len(ids), 500):
+                    batch = ids[i:i + 500]
+                    conn.execute(
+                        f"DELETE FROM tmdb_lookup_failures WHERE content_type=? AND item_id IN ({','.join('?' * len(batch))})",
+                        (content_type, *batch))
+                cleared += len(ids)
+            _commit_with_retry(conn)
+        finally:
+            conn.close()
+    logger.info("[clear_suspect_tmdb_ids] %s: cleared tmdb_id on %s rows (%s ids)", content_type, cleared, len(wanted))
+    return {"cleared": cleared}
+
+
 def auto_merge_movie_by_tmdb(movie_id: int) -> None:
     """Called right after enrichment confirms/refreshes `movie_id`'s tmdb_id
     (see vod_importer.enrich_movie) -- every OTHER movie row sharing that
@@ -12640,6 +12806,13 @@ def auto_merge_movie_by_tmdb(movie_id: int) -> None:
     movie = get_movie(movie_id)
     tmdb_id = movie.get("tmdb_id") if movie else None
     if not tmdb_id:
+        return
+    reason = is_suspect_tmdb_id("movie", tmdb_id)
+    if reason:
+        logger.debug(
+            "[auto_merge_movie_by_tmdb] tmdb_id=%s is suspect (%s) -- not auto-merging movie id=%s",
+            tmdb_id, reason, movie_id,
+        )
         return
 
     conn = _connect()
@@ -12765,6 +12938,13 @@ def auto_merge_series_by_tmdb(series_id: int) -> None:
     series = get_series(series_id)
     tmdb_id = series.get("tmdb_id") if series else None
     if not tmdb_id:
+        return
+    reason = is_suspect_tmdb_id("series", tmdb_id)
+    if reason:
+        logger.debug(
+            "[auto_merge_series_by_tmdb] tmdb_id=%s is suspect (%s) -- not auto-merging series id=%s",
+            tmdb_id, reason, series_id,
+        )
         return
 
     conn = _connect()
