@@ -485,7 +485,7 @@ def test_unwanted_episode_source_approval_hides_only_that_feed(db, tmp_path, mon
     assert db.get_series(sid)["review_excluded"] == 0
 
 
-def test_language_mismatch_with_any_wanted_observation_stays_manual_review(db, tmp_path, monkeypatch):
+def test_language_mismatch_with_one_wanted_observation_is_proposed(db, tmp_path, monkeypatch):
     monkeypatch.setattr(config, "CONFIG_FILE", tmp_path / "wanted-language-mixed.json")
     config.save_enabled_languages(["EN"])
     pid = db.upsert_provider("mixed-report-language", "", "", "", provider_type="library")
@@ -501,7 +501,8 @@ def test_language_mismatch_with_any_wanted_observation_stays_manual_review(db, t
     db.set_source_language_probe("movie", sid, ["DE", "EN"], "observed", "local_embedded_audio_tags", "high")
 
     row = next(result for result in db.list_language_mismatches()["results"] if result["source_id"] == sid)
-    assert row["safe_to_apply"] is False
+    assert row["safe_to_apply"] is True
+    assert row["proposed_language"] == "EN"
     assert row["proposed_archive"] is False
     with pytest.raises(ValueError, match="choose one of the observed languages"):
         db.decide_language_mismatch("movie", sid, "approved")

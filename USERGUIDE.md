@@ -2444,10 +2444,10 @@ A check never changes playback by itself.
 - **No usable tag** — shown separately under **Unknown language review**, where you
   choose one of your enabled playback languages (your Primary Language is
   pre-selected) and confirm it. Rows can be selected in bulk: **Confirm selected as
-  XX** records one language for all of them in a single request (up to 250 at a
+  XX** records one language for all of them in a single request (up to 3,000 at a
   time), **Retry selected** queues them for another check, **Archive selected**
   archives the movie or series (the source itself is kept), and **Delete selected**
-  removes the sources. Each asks for confirmation first.
+  removes the sources, up to 250 at a time. Each asks for confirmation first.
 
 **Monitoring is off by default.** Press **Enable monitoring** to let the app check
 sources quietly in the background, or **Run one cycle now** to run a single batch.
@@ -2476,9 +2476,14 @@ connection is never pushed:
 be selected in bulk (shift-click selects a range):
 
 - **Apply language** — records the language found in the audio as the source's
-  language. The movie or series is not archived. When the audio carried several
-  languages and none is a clear single answer, the row shows a **Choose language**
-  list of the observed tags; pick one and use **Apply selected language**.
+  language. The movie or series is not archived. A row is proposed automatically
+  when the audio carries one language, or several of which only one is in your
+  enabled playback languages (for example Spanish and Turkish proposes Spanish).
+  When two or more enabled languages are present, the row shows a **Choose
+  language** list of just those; pick one and use **Apply selected language**.
+- **Apply XX to selected** — pick a language next to the button to record it on
+  every selected source whose audio contains it. Other selected rows are not
+  changed, stay selected and are counted in the summary.
 - **Archive parent** — shown when every language found is outside your enabled
   playback languages. It sets the source to the language found, which hides that
   source, and archives the movie or series **only if no other source has a wanted

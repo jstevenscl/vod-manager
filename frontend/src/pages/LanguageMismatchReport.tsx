@@ -24,6 +24,7 @@ type Mismatch = {
   safe_to_apply: boolean
   proposed_language: string | null
   proposed_archive: boolean
+  wanted_languages: string[]
 }
 
 type Stats = { eligible: { movies: number; series: number; total: number }; pending_review: number; wanted_languages: string[]; history: { day: string; probes: number; mismatches: number; not_needed: number; outside_wanted: number; wanted_only: number; errors: number }[]; provider_history: { provider: string; type: 'M' | 'S'; probes: number; mismatches: number; not_needed: number; outside_wanted: number; wanted_only: number; errors: number }[] }
@@ -50,6 +51,7 @@ export default function LanguageMismatchReport() {
   const [bulkProgress, setBulkProgress] = useState<{ done: number; total: number; archived: number; updated: number; kept: number; failed: number } | null>(null)
   const bulkRunning = useRef(false)
   const [rowLanguages, setRowLanguages] = useState<Record<string, string>>({})
+  const [bulkLanguage, setBulkLanguage] = useState('')
   const [selectionAnchor, setSelectionAnchor] = useState<string | null>(null)
   const [providerFilters, setProviderFilters] = useState<string[]>([])
   const [observedFilters, setObservedFilters] = useState<string[]>([])
@@ -158,13 +160,24 @@ export default function LanguageMismatchReport() {
     },
     onError: (e: any) => notify(e?.response?.data?.detail ?? 'Could not start the language check cycle.'),
   })
-  const runBulk = async (decision: 'approved' | 'rejected', all = false) => {
+  const wantedOptions = report.data?.enabled_languages ?? []
+  const chosenBulkLanguage = bulkLanguage || wantedOptions[0] || ''
+  const canApplyLanguage = (row: Mismatch, language: string) => !row.proposed_archive && (row.wanted_languages ?? []).includes(language)
+  const languageTargetCount = rows.filter((r) => selected.has(key(r)) && canApplyLanguage(r, chosenBulkLanguage)).length
+
+  const runBulk = async (decision: 'approved' | 'rejected', all = false, chosen?: string) => {
     const targets = all ? rows : rows.filter((r) => selected.has(key(r)))
-    const safeTargets = decision === 'approved' ? targets.filter((r) => r.safe_to_apply) : targets
-    if (!safeTargets.length) { notify(decision === 'approved' ? 'No safely proposed actions are selected for approval.' : 'No mismatches are selected.'); return }
+    const safeTargets = decision === 'approved' ? targets.filter((r) => chosen ? canApplyLanguage(r, chosen) : r.safe_to_apply) : targets
+    const skipped = all ? [] : targets.filter((r) => !safeTargets.includes(r))
+    const skippedNote = skipped.length
+      ? `${skipped.length} selected source${skipped.length === 1 ? ' was' : 's were'} not changed and ${skipped.length === 1 ? 'stays' : 'stay'} selected: ${chosen ? `the audio does not include ${chosen}, or the proposed action is to archive` : 'choose a language first'}.`
+      : ''
+    if (!safeTargets.length) { notify(decision === 'approved' ? (chosen ? `None of the selected sources can be set to ${chosen}. Their audio does not include it, or the proposed action is to archive.` : 'No safely proposed actions are selected for approval. Rows with more than one wanted language need a language: pick one and use "Apply to selected".') : 'No mismatches are selected.'); return }
     const archiveCount = safeTargets.filter((row) => row.proposed_archive).length
     const message = decision === 'rejected'
       ? `Keep ${safeTargets.length} selected source${safeTargets.length === 1 ? '' : 's'} as-is? No changes will be made.`
+      : chosen
+        ? `Record ${chosen} as the source language for ${safeTargets.length} selected source${safeTargets.length === 1 ? '' : 's'}? No parent will be archived.${skippedNote ? `\n\n${skippedNote}` : ''}`
       : archiveCount
         ? `Archive ${archiveCount} title${archiveCount === 1 ? '' : 's'}?\n\nNone of the observed languages (${[...new Set(safeTargets.filter((row) => row.proposed_archive).flatMap((row) => row.observed_languages.filter((l) => l && l !== 'UNKNOWN')))].sort().join(', ')}) are wanted. Each source will be set to its observed language and hidden, and the title archived unless another source has a wanted language.${safeTargets.length > archiveCount ? `\n\n${safeTargets.length - archiveCount} other source${safeTargets.length - archiveCount === 1 ? '' : 's'} will be labeled with the observed language.` : ''}`
         : `Record the observed language for ${safeTargets.length} selected source${safeTargets.length === 1 ? '' : 's'}? No parent will be archived.`
@@ -176,7 +189,7 @@ export default function LanguageMismatchReport() {
     try {
       for (const row of safeTargets) {
         try {
-          const result = await decide.mutateAsync({ row, decision, ...(decision === 'approved' && !row.proposed_archive && row.proposed_language ? { language: row.proposed_language } : {}) })
+          const result = await decide.mutateAsync({ row, decision, ...(decision === 'approved' && !row.proposed_archive && (chosen ?? row.proposed_language) ? { language: chosen ?? row.proposed_language ?? undefined } : {}) })
           if (result.decision === 'rejected') tally.kept += 1
           else if (result.action === 'parent_archived' || result.action === 'language_updated_and_archived') tally.archived += 1
           else tally.updated += 1
@@ -186,7 +199,7 @@ export default function LanguageMismatchReport() {
         tally.done += 1
         setBulkProgress({ ...tally })
       }
-      setSelected(new Set())
+      setSelected(new Set(skipped.map(key)))
       setSelectionAnchor(null)
     } finally {
       bulkRunning.current = false
@@ -200,6 +213,7 @@ export default function LanguageMismatchReport() {
             tally.archived && `${tally.archived} parent${tally.archived === 1 ? '' : 's'} archived; source language set to the observed language.`,
             tally.updated && `${tally.updated} source${tally.updated === 1 ? '' : 's'} relabeled; title stays available (another feed has a wanted language).`,
             tally.failed && `${tally.failed} failed; ${tally.failed === 1 ? 'it remains' : 'they remain'} in the report.`,
+            skippedNote,
           ].filter(Boolean).join('\n\n') || 'No changes were made.')
     }
   }
@@ -362,6 +376,8 @@ export default function LanguageMismatchReport() {
         <details className="relative"><summary className="cursor-pointer rounded border border-border px-2 py-1 text-[11px] text-foreground">Observed{observedFilters.length ? ` (${observedFilters.length})` : ''}</summary><div className="absolute left-0 z-30 mt-1 max-h-60 min-w-56 overflow-auto rounded border border-border bg-card p-2 shadow-lg">{observedOptions.map((observed) => <label className="flex items-center gap-2 whitespace-nowrap py-1 text-[11px] text-foreground" key={observed}><input type="checkbox" checked={observedFilters.includes(observed)} onChange={() => setObservedFilters((old) => old.includes(observed) ? old.filter((value) => value !== observed) : [...old, observed])} />{observed}</label>)}{observedFilters.length > 0 && <button className="mt-1 text-[11px] text-primary" onClick={() => setObservedFilters([])}>Clear observed</button>}</div></details>
         <button className="border border-border rounded px-2 py-1 hover:bg-accent" onClick={() => { setSelected((old) => old.size === filteredRows.length ? new Set() : new Set(filteredRows.map(key))); setSelectionAnchor(null) }}>{selected.size === filteredRows.length && filteredRows.length ? 'Clear selection' : 'Select all shown'}</button>
         <button className="inline-flex items-center gap-1.5 border border-emerald-500/40 text-emerald-400 rounded px-2 py-1 hover:bg-emerald-500/10 disabled:opacity-50" disabled={decide.isPending || !!bulkAction || !selected.size} onClick={() => runBulk('approved')}>{bulkAction === 'approved' ? <><Loader2 size={12} className="animate-spin" /> Approving selected…</> : 'Approve selected'}</button>
+        <select aria-label="Language to apply to selected sources" title="Wanted playback languages" className="rounded border border-border bg-background px-2 py-1 text-foreground" value={chosenBulkLanguage} disabled={decide.isPending || !!bulkAction} onChange={(e) => setBulkLanguage(e.target.value)}>{wantedOptions.map((code) => <option key={code} value={code}>{code}</option>)}</select>
+        <button title="Sets the chosen language on each selected source whose audio includes it. Other selected rows are left alone." className="border border-emerald-500/40 text-emerald-400 rounded px-2 py-1 hover:bg-emerald-500/10 disabled:opacity-50" disabled={decide.isPending || !!bulkAction || !languageTargetCount} onClick={() => runBulk('approved', false, chosenBulkLanguage)}>Apply {chosenBulkLanguage || '—'} to selected ({languageTargetCount})</button>
         <button className="inline-flex items-center gap-1.5 border border-amber-500/40 text-amber-400 rounded px-2 py-1 hover:bg-amber-500/10 disabled:opacity-50" disabled={decide.isPending || !!bulkAction || !selected.size} onClick={() => runBulk('rejected')}>{bulkAction === 'rejected' ? <><Loader2 size={12} className="animate-spin" /> Keeping selected…</> : 'Keep selected'}</button>
         <button className="inline-flex items-center gap-1.5 border border-emerald-500/40 text-emerald-400 rounded px-2 py-1 hover:bg-emerald-500/10 disabled:opacity-50" disabled={decide.isPending || !!bulkAction || !rows.length} onClick={() => runBulk('approved', true)}>{bulkAction === 'approved' ? <><Loader2 size={12} className="animate-spin" /> Approving all proposed…</> : 'Approve all proposed'}</button>
         <button className="inline-flex items-center gap-1.5 border border-amber-500/40 text-amber-400 rounded px-2 py-1 hover:bg-amber-500/10 disabled:opacity-50" disabled={decide.isPending || !!bulkAction || !rows.length} onClick={() => runBulk('rejected', true)}>{bulkAction === 'rejected' ? <><Loader2 size={12} className="animate-spin" /> Keeping all…</> : 'Keep all'}</button>
@@ -370,7 +386,7 @@ export default function LanguageMismatchReport() {
       <details className="rounded-md border border-border/70 bg-background/50 px-3 py-2">
         <summary className="cursor-pointer text-[11px] font-medium">How decisions work</summary>
         <div className="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-[11px] text-muted-foreground">
-          <span><strong className="text-emerald-400">Apply language</strong> — records a single observed language when it is wanted.</span>
+          <span><strong className="text-emerald-400">Apply language</strong> — records the one wanted language found in the audio. When two or more wanted languages are found, choose one on the row, or select rows and use Apply to selected.</span>
         <span><strong className="text-amber-400">Archive parent</strong> — when every observed language is unwanted, sets the source to that language (hiding it) and archives the parent unless another source has a wanted language.</span>
         <span><strong className="text-foreground">Keep as-is</strong> — makes no changes and stops future checks for that source.</span>
         </div>
@@ -391,7 +407,7 @@ export default function LanguageMismatchReport() {
                 <td className="p-2"><div>{row.observed_languages.map(languageLabel).join(', ')}</div><div className={row.proposed_archive ? 'text-[11px] text-amber-400' : 'text-[11px] text-white'}>{row.proposed_archive ? 'All observed languages are unwanted' : 'At least one observed language is wanted'}</div></td>
                 <td className="p-2">{row.proposed_archive ? <span className="text-amber-400">Archive parent; set source to {languageLabel(row.observed_languages.find((l) => l && l !== 'UNKNOWN'))}</span> : disabled ? 'Manual review required' : <>Apply {languageLabel(row.proposed_language)}</>}</td>
                 <td className="p-2 text-muted-foreground">{row.language_probed_at ? new Date(row.language_probed_at).toLocaleString() : '—'}</td>
-                <td className="p-2"><div className="flex flex-wrap items-center gap-1">{disabled && !row.proposed_archive && <select aria-label={`Language to record for ${row.title}`} className="rounded border border-border bg-background px-1 py-1" value={rowLanguages[id] ?? ''} onChange={(e) => setRowLanguages((old) => ({ ...old, [id]: e.target.value }))}><option value="">Choose language</option>{row.observed_languages.filter((language) => language !== 'UNKNOWN').map((language) => <option key={language} value={language}>{languageLabel(language)}</option>)}</select>}{!row.proposed_archive && <button title="Record the selected observed language" disabled={decide.isPending || (disabled && !rowLanguages[id])} className="inline-flex items-center gap-1 px-1.5 py-1 rounded border border-emerald-500/40 text-emerald-400 hover:bg-emerald-500/10 disabled:opacity-40" onClick={() => confirmDecision(row, 'approved', rowLanguages[id] ?? row.proposed_language ?? undefined)}>{decide.isPending && decide.variables?.row.kind === row.kind && decide.variables.row.source_id === row.source_id ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />} {disabled ? 'Apply selected language' : 'Apply language'}</button>}{row.proposed_archive && <button title="Set the source to the observed language and archive the parent" disabled={decide.isPending} className="inline-flex items-center gap-1 px-1.5 py-1 rounded border border-amber-500/40 text-amber-400 hover:bg-amber-500/10 disabled:opacity-40" onClick={() => confirmArchiveParent(row)}>{decide.isPending && decide.variables?.row.kind === row.kind && decide.variables.row.source_id === row.source_id ? <Loader2 size={13} className="animate-spin" /> : null}{decide.isPending && decide.variables?.row.kind === row.kind && decide.variables.row.source_id === row.source_id ? 'Archiving…' : 'Archive parent'}</button>}<button title="Keep unchanged after confirmation" disabled={decide.isPending} className="inline-flex items-center gap-1 px-1.5 py-1 rounded border border-amber-500/40 text-amber-400 hover:bg-amber-500/10 disabled:opacity-40" onClick={() => confirmDecision(row, 'rejected')}><X size={13} /> Keep as-is</button></div><div className="mt-1 space-y-0.5 text-[10px] text-muted-foreground"><div>{disabled ? 'Choose the correct tag to update this provider source.' : row.proposed_archive ? `All observed languages are unwanted; approving sets the source to ${languageLabel(row.observed_languages.find((l) => l && l !== 'UNKNOWN'))} and archives the parent.` : 'Records the observed source language.'}</div><div>Keep as-is: no changes; no future checks</div></div></td>
+                <td className="p-2"><div className="flex flex-wrap items-center gap-1">{disabled && !row.proposed_archive && <select aria-label={`Language to record for ${row.title}`} className="rounded border border-border bg-background px-1 py-1" value={rowLanguages[id] ?? ''} onChange={(e) => setRowLanguages((old) => ({ ...old, [id]: e.target.value }))}><option value="">Choose language</option>{(row.wanted_languages ?? []).map((language) => <option key={language} value={language}>{languageLabel(language)}</option>)}</select>}{!row.proposed_archive && <button title="Record the selected observed language" disabled={decide.isPending || (disabled && !rowLanguages[id])} className="inline-flex items-center gap-1 px-1.5 py-1 rounded border border-emerald-500/40 text-emerald-400 hover:bg-emerald-500/10 disabled:opacity-40" onClick={() => confirmDecision(row, 'approved', rowLanguages[id] ?? row.proposed_language ?? undefined)}>{decide.isPending && decide.variables?.row.kind === row.kind && decide.variables.row.source_id === row.source_id ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />} {disabled ? 'Apply selected language' : 'Apply language'}</button>}{row.proposed_archive && <button title="Set the source to the observed language and archive the parent" disabled={decide.isPending} className="inline-flex items-center gap-1 px-1.5 py-1 rounded border border-amber-500/40 text-amber-400 hover:bg-amber-500/10 disabled:opacity-40" onClick={() => confirmArchiveParent(row)}>{decide.isPending && decide.variables?.row.kind === row.kind && decide.variables.row.source_id === row.source_id ? <Loader2 size={13} className="animate-spin" /> : null}{decide.isPending && decide.variables?.row.kind === row.kind && decide.variables.row.source_id === row.source_id ? 'Archiving…' : 'Archive parent'}</button>}<button title="Keep unchanged after confirmation" disabled={decide.isPending} className="inline-flex items-center gap-1 px-1.5 py-1 rounded border border-amber-500/40 text-amber-400 hover:bg-amber-500/10 disabled:opacity-40" onClick={() => confirmDecision(row, 'rejected')}><X size={13} /> Keep as-is</button></div><div className="mt-1 space-y-0.5 text-[10px] text-muted-foreground"><div>{disabled ? 'More than one wanted language is in the audio. Choose which one to record.' : row.proposed_archive ? `All observed languages are unwanted; approving sets the source to ${languageLabel(row.observed_languages.find((l) => l && l !== 'UNKNOWN'))} and archives the parent.` : 'Records the observed source language.'}</div><div>Keep as-is: no changes; no future checks</div></div></td>
               </tr>
             })}</tbody>
           </table>
