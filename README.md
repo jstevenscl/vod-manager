@@ -445,7 +445,9 @@ setting picks the default language for detection and correction), a
 **Language Mismatch Report** (checks a few sources at a time by reading the
 embedded audio language tags, rotates across providers, backs off from any
 provider that is full or throttling, and changes nothing until you approve each
-decision; monitoring is off by default; unknown-language rows can be confirmed
+decision; monitoring is off by default; a file with several languages where only
+one is wanted is proposed automatically, and a chosen language can be applied to
+many selected rows at once; unknown-language rows can be confirmed
 or archived in bulk, and an optional, off-by-default **auto-clean** can hide
 feeds whose audio and TMDB both say they are an unwanted language, with a log
 and one-click revert), **Duplicate Finder** (matches on

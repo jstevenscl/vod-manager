@@ -8144,8 +8144,8 @@ def approve_language_probe_sources(sources: list[dict], language: str) -> dict:
     enabled = set(get_enabled_languages())
     if not confirmed_language or confirmed_language not in enabled:
         raise ValueError("confirmed language must be enabled for playback")
-    if not sources or len(sources) > 250:
-        raise ValueError("select between 1 and 250 sources")
+    if not sources or len(sources) > 3000:
+        raise ValueError("select between 1 and 3000 sources")
 
     grouped: dict[str, list[int]] = {"movie": [], "episode": []}
     seen: set[tuple[str, int]] = set()
@@ -8778,7 +8778,7 @@ def list_language_mismatches(limit: int = 1000) -> dict:
     conn = _connect()
     try:
         rows = []
-        movie_rows = conn.execute("""
+        movie_sql = """
             SELECT 'movie' AS kind, ms.id AS source_id, m.id AS item_id,
                    m.name AS title, m.year, m.tmdb_id, ms.language AS configured_language,
                    ms.language_probe_languages, ms.language_probe_status,
@@ -8789,9 +8789,9 @@ def list_language_mismatches(limit: int = 1000) -> dict:
             WHERE p.is_active=1 AND m.review_excluded=0
               AND ms.language_probe_status='observed'
               AND ms.language_probe_decision IS NULL
-            ORDER BY ms.language_probed_at DESC LIMIT ?
-        """, (limit,)).fetchall()
-        series_rows = conn.execute("""
+            ORDER BY ms.language_probed_at DESC LIMIT ? OFFSET ?
+        """
+        series_sql = """
             SELECT 'episode' AS kind, es.id AS source_id, s.id AS item_id,
                    s.name AS title, s.year, s.tmdb_id, es.language AS configured_language,
                    es.language_probe_languages, es.language_probe_status,
@@ -8803,31 +8803,64 @@ def list_language_mismatches(limit: int = 1000) -> dict:
             WHERE p.is_active=1 AND s.review_excluded=0
               AND es.language_probe_status='observed'
               AND es.language_probe_decision IS NULL
-            ORDER BY es.language_probed_at DESC LIMIT ?
-        """, (limit,)).fetchall()
-        for row in (*movie_rows, *series_rows):
+            ORDER BY es.language_probed_at DESC LIMIT ? OFFSET ?
+        """
+        def _build(row):
             item = dict(row)
             try:
                 observed = sorted(set(json.loads(item.pop("language_probe_languages") or "[]")))
             except (TypeError, ValueError):
                 observed = []
             if not observed or all(language == "UNKNOWN" for language in observed):
-                continue
+                return None
             if languages_match(item.get("configured_language"), observed):
-                continue
+                return None
             item["observed_languages"] = observed
             usable_observed = {language for language in observed if language and language != "UNKNOWN"}
             item["proposed_archive"] = bool(usable_observed) and not any(languages_match(e, usable_observed) for e in [*enabled, "MULTI"])
-            item["safe_to_apply"] = item["proposed_archive"] or len(usable_observed) == 1
-            item["proposed_language"] = next(iter(usable_observed)) if len(usable_observed) == 1 and not item["proposed_archive"] else None
+            # One wanted language among several tags is not ambiguous: propose it. Two or
+            # more wanted languages still need a person's choice.
+            item["wanted_languages"] = [e for e in [*enabled, "MULTI"] if languages_match(e, usable_observed)]
+            wanted_tags = sorted(tag for tag in usable_observed
+                                 if any(languages_match(e, [tag]) for e in item["wanted_languages"]))
+            proposed = None
+            if not item["proposed_archive"]:
+                if len(usable_observed) == 1:
+                    proposed = next(iter(usable_observed))
+                elif len({canonical_language(tag) for tag in wanted_tags}) == 1:
+                    proposed = wanted_tags[0]
+            item["safe_to_apply"] = item["proposed_archive"] or proposed is not None
+            item["proposed_language"] = proposed
             item["enabled_languages"] = enabled
-            rows.append(item)
+            return item
+
+        # The probe-language filtering happens in Python, so a SQL LIMIT alone would
+        # spend the whole budget on unknown-only / already-matching rows and hide the
+        # real mismatches behind them. Page through until `limit` rows are KEPT.
+        def _kept(sql, page=1000):
+            kept, offset = 0, 0
+            while kept < limit:
+                chunk = conn.execute(sql, (page, offset)).fetchall()
+                if not chunk:
+                    return
+                for row in chunk:
+                    item = _build(row)
+                    if item is not None:
+                        yield item
+                        kept += 1
+                        if kept >= limit:
+                            return
+                if len(chunk) < page:
+                    return
+                offset += page
+
+        rows = [*_kept(movie_sql), *_kept(series_sql)]
         return {"enabled_languages": enabled, "count": len(rows), "results": rows}
     finally:
         conn.close()
 
 
-def list_language_unknowns(limit: int = 1000) -> dict:
+def list_language_unknowns(limit: int = 3000) -> dict:
     """List probe results with no usable embedded language signal.
 
     Unknown results are intentionally separate from mismatches: they are not
@@ -10794,7 +10827,7 @@ def bulk_import_movies(provider_id: int, items: list[dict], _retry_depth: int = 
                                 # correct: a real title deserves its own row
                                 # until something actually corroborates the
                                 # match.
-                                if len(candidates) == 1 and candidates[0]["tmdb_id"]:
+                                if len(candidates) == 1 and candidates[0]["tmdb_id"] and not _tmdb_ids_conflict(candidates[0]["tmdb_id"], item.get("tmdb_id")):
                                     movie_id = candidates[0]["id"]
                                     did_match = True
                                     # Same archive-upgrade check as the exact (name, year)
@@ -11212,7 +11245,7 @@ def bulk_import_series(provider_id: int, items: list[dict], _retry_depth: int = 
                                     "SELECT id, tmdb_id, import_provider_id, review_excluded, review_excluded_manual FROM series WHERE name=?",
                                     (name,),
                                 ).fetchall()
-                                if len(candidates) == 1 and candidates[0]["tmdb_id"]:
+                                if len(candidates) == 1 and candidates[0]["tmdb_id"] and not _tmdb_ids_conflict(candidates[0]["tmdb_id"], item.get("tmdb_id")):
                                     did_match = True
                                     series_id_for_detail = candidates[0]["id"]
                                     conn.execute("UPDATE series SET provider_category_name=?, raw_name=? WHERE id=?", (item.get("provider_category_name"), item.get("raw_name"), candidates[0]["id"]))
@@ -11559,7 +11592,7 @@ def bulk_import_plex_movies(provider_id: int, items: list[dict]) -> dict:
                                 # correct: a real title deserves its own row
                                 # until something actually corroborates the
                                 # match.
-                                if len(candidates) == 1 and candidates[0]["tmdb_id"]:
+                                if len(candidates) == 1 and candidates[0]["tmdb_id"] and not _tmdb_ids_conflict(candidates[0]["tmdb_id"], item.get("tmdb_id")):
                                     movie_id = candidates[0]["id"]
                                     did_match = True
                                     sets, set_params = _plex_detail_update_sql(detail, item.get("tmdb_id"), item.get("preserve_existing_detail"))
@@ -11731,9 +11764,9 @@ def bulk_import_plex_series(provider_id: int, items: list[dict]) -> dict:
                                 # disambiguation at all, unlike every other null-year
                                 # match path in this codebase.
                                 candidates = conn.execute(
-                                    "SELECT id, review_excluded, review_excluded_manual FROM series WHERE name=?", (name,)
+                                    "SELECT id, tmdb_id, review_excluded, review_excluded_manual FROM series WHERE name=?", (name,)
                                 ).fetchall()
-                                if len(candidates) == 1:
+                                if len(candidates) == 1 and not _tmdb_ids_conflict(candidates[0]["tmdb_id"], item.get("tmdb_id")):
                                     series_id = candidates[0]["id"]
                                     sets, set_params = _plex_detail_update_sql(detail, item.get("tmdb_id"), item.get("preserve_existing_detail"))
                                     conn.execute(f"UPDATE series SET {sets}, updated_at=? WHERE id=?", (*set_params, now, series_id))
@@ -13777,9 +13810,15 @@ def resolve_year_review(content_type: str, item_id: int, year: int, tmdb_id: str
                 conn.close()
                 raise ValueError(f"{content_type} {item_id} not found")
 
+            my_tmdb = tmdb_id or row["tmdb_id"]
             existing = conn.execute(
-                f"SELECT id FROM {table} WHERE name=? AND year=? AND id != ?", (row["name"], year, item_id),
+                f"SELECT id, tmdb_id FROM {table} WHERE name=? AND year=? AND id != ? "
+                f"ORDER BY (tmdb_id IS NOT NULL AND tmdb_id != ?) ASC, id ASC",
+                (row["name"], year, item_id, my_tmdb or ""),
             ).fetchone()
+            # Different confirmed tmdb_ids = different films sharing title+year.
+            if existing and _tmdb_ids_conflict(my_tmdb, existing["tmdb_id"]):
+                existing = None
             conn.close()
 
             if existing:
@@ -14359,8 +14398,8 @@ def bulk_set_review_excluded(content_type: str, ids: list[int], excluded: bool) 
 
 def bulk_archive_language_probe_parents(items: list[dict]) -> dict:
     """Archive unique movie/series parents from Unknown Language Review atomically."""
-    if not items or len(items) > 250:
-        raise ValueError("select between 1 and 250 parent items")
+    if not items or len(items) > 3000:
+        raise ValueError("select between 1 and 3000 parent items")
     grouped: dict[str, set[int]] = {"movie": set(), "episode": set()}
     for item in items:
         kind = str(item.get("kind") or "")
@@ -14659,8 +14698,13 @@ def resolve_missing_artwork(
             existing = None
             if (final_name, final_year) != (row["name"], row["year"]):
                 existing = conn.execute(
-                    f"SELECT id FROM {table} WHERE name=? AND year IS ? AND id != ?", (final_name, final_year, item_id),
+                    f"SELECT id, tmdb_id FROM {table} WHERE name=? AND year IS ? AND id != ? "
+                    f"ORDER BY (tmdb_id IS NOT NULL AND tmdb_id != ?) ASC, id ASC",
+                    (final_name, final_year, item_id, (tmdb_id or row["tmdb_id"]) or ""),
                 ).fetchone()
+                # Different confirmed tmdb_ids = different films; don't merge.
+                if existing and _tmdb_ids_conflict(tmdb_id or row["tmdb_id"], existing["tmdb_id"]):
+                    existing = None
 
             if existing:
                 # Give the surviving row the poster/tmdb_id before folding this one
@@ -15014,6 +15058,11 @@ def series_has_placeholder_episodes(series_id: int) -> bool:
         conn.close()
 
 
+def _tmdb_ids_conflict(a, b) -> bool:
+    """True when both ids are set and differ -- i.e. provably different titles."""
+    return bool(a) and bool(b) and str(a) != str(b)
+
+
 def rename_item(content_type: str, item_id: int, name: str, year: int | None) -> dict:
     """Manually corrects a movie/series' own name/year -- the general
     escape hatch for whatever a provider's own catalog data got wrong (most
@@ -15037,8 +15086,15 @@ def rename_item(content_type: str, item_id: int, name: str, year: int | None) ->
             existing = None
             if (name, year) != (row["name"], row["year"]):
                 existing = conn.execute(
-                    f"SELECT id FROM {table} WHERE name=? AND year IS ? AND id != ?", (name, year, item_id),
+                    f"SELECT id, tmdb_id FROM {table} WHERE name=? AND year IS ? AND id != ? "
+                    f"ORDER BY (tmdb_id IS NOT NULL AND tmdb_id != ?) ASC, id ASC",
+                    (name, year, item_id, row["tmdb_id"] or ""),
                 ).fetchone()
+                # Two rows with confirmed, DIFFERENT tmdb_ids are different
+                # films that merely share a title+year (e.g. remakes in
+                # different categories) -- never fold one into the other.
+                if existing and _tmdb_ids_conflict(row["tmdb_id"], existing["tmdb_id"]):
+                    existing = None
             conn.close()
 
             if existing:

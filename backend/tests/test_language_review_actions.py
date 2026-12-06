@@ -40,7 +40,7 @@ def test_all_unwanted_observed_languages_propose_parent_archive(db, monkeypatch,
     assert db.get_movie(movie_id)["review_excluded"] == 1
 
 
-def test_mixed_wanted_and_unwanted_observations_still_require_language_choice(db, monkeypatch):
+def test_single_wanted_among_unwanted_observations_is_proposed_but_not_guessed(db, monkeypatch):
     monkeypatch.setattr(config, "CONFIG_FILE", config.CONFIG_FILE.parent / "language-choice-mixed.json")
     config.save_enabled_languages(["EN"])
     provider_id = db.upsert_provider("language-choice-mixed-provider", "", "", "", provider_type="library")
@@ -54,7 +54,8 @@ def test_mixed_wanted_and_unwanted_observations_still_require_language_choice(db
     db.set_source_language_probe("movie", source_id, ["DE", "EN"], "observed", "local_embedded_audio_tags", "high")
 
     row = next(item for item in db.list_language_mismatches()["results"] if item["source_id"] == source_id)
-    assert row["safe_to_apply"] is False
+    assert row["safe_to_apply"] is True
+    assert row["proposed_language"] == "EN"
     assert row["proposed_archive"] is False
     with pytest.raises(ValueError, match="choose one of the observed languages"):
         db.decide_language_mismatch("movie", source_id, "approved")

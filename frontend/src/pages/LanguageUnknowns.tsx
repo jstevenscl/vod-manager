@@ -86,7 +86,9 @@ export default function LanguageUnknowns() {
   const bulk = (value: ActionValue) => {
     const targets = visible.filter((row) => selected.has(key(row)))
     if (!targets.length) { notify('No unknown-language sources are selected.'); return }
-    if (value === 'approve' && targets.length > 250) { notify('Confirm up to 250 sources at a time.'); return }
+    if (value === 'approve' && targets.length > 3000) { notify('Confirm up to 3,000 sources at a time.'); return }
+    // Delete is permanent, so it keeps the smaller limit.
+    if (value === 'delete' && targets.length > 250) { notify('Delete up to 250 sources at a time.'); return }
     if (value === 'approve' && !bulkLanguage) { notify('Choose an enabled language to confirm.'); return }
     const message = value === 'approve' ? `Record ${bulkLanguage} as the confirmed language for ${targets.length} selected source${targets.length === 1 ? '' : 's'}?\n\nThis saves the language choice, marks each source validated, and stops future scans for them. Nothing will be archived.` : value === 'retry' ? `Retry ${targets.length} selected language checks?` : `Delete ${targets.length} selected source${targets.length === 1 ? '' : 's'}? This cannot be undone.`
     if (!window.confirm(message)) return
@@ -101,7 +103,7 @@ export default function LanguageUnknowns() {
     const targets = visible.filter((row) => selected.has(key(row)))
     const parents = [...new Map(targets.map((row) => [`${row.kind}:${row.item_id}`, { kind: row.kind, item_id: row.item_id }])).values()]
     if (!parents.length) { notify('No parent items are selected.'); return }
-    if (parents.length > 250) { notify('Archive up to 250 parent items at a time.'); return }
+    if (parents.length > 3000) { notify('Archive up to 3,000 parent items at a time.'); return }
     const message = `Archive ${parents.length} selected parent item${parents.length === 1 ? '' : 's'}?\n\nTheir category placements will be removed. Provider sources and content records will be kept. Use Delete only when you intend to permanently remove a provider source.`
     if (window.confirm(message)) archiveParents.mutate(parents)
   }

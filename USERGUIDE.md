@@ -1641,9 +1641,19 @@ this does not open the title's detail view. If a title is also marked 18+, that 
   otherwise wrong title/year with no other way to correct it — this fixes
   that directly. If the corrected name+year now matches an existing pool
   entry exactly, the two are merged automatically instead of leaving a
-  duplicate.
+  duplicate — **unless both titles already carry a TMDB id and the ids
+  differ.** Two different films can share a title and a year (a remake in
+  another category, say); once each has its own TMDB id they are kept as
+  separate entries no matter how you rename them or what year you give them.
+  The same rule applies when you set a year from Metadata Review or Needs
+  Review, or fix a title from Missing Artwork. If only one of the two has a
+  TMDB id (or neither does), the merge still happens as before, so set the
+  TMDB id on each title first (**Set TMDB id**, below) if they really are
+  different movies.
 
 ![Renaming a movie](docs/screenshots/rename-movie.png)
+
+![Two movies named the same with the same year, kept separate because their TMDB ids (#111 and #222) differ](docs/screenshots/same-title-different-tmdb.jpg)
 
 - **Use TMDB title** — appears next to *Rename / fix year* whenever the item
   already has a confirmed TMDB match. One click renames it to TMDB's own
@@ -2291,6 +2301,12 @@ the same name — too ambiguous to auto-merge, so they're held out of every
 category until you (or the AI, as a suggestion) pick the right one, usually
 from a real TMDB match rather than having to research it yourself.
 
+An item imported with no year is also never attached to an existing title
+whose confirmed TMDB id is **different** from the id the provider sent for it.
+Two films that share a name (a remake, say) stay separate entries across
+re-imports; the new one is created on its own and held here until you give it
+a year.
+
 ### Metadata Review
 
 A broader, sidebar-level version of the same idea (**Metadata Review** nav
@@ -2307,7 +2323,9 @@ AI-assisted TMDB matching described in [§10](#10-ai-assisted-features), just
 scoped to this queue) — search TMDB and select the exact result to record a
 confirmed TMDB id and year; if the corrected identity already matches an
 existing pool entry, sources and categories merge into it automatically,
-same as everywhere else in the app. The search looks in your
+same as everywhere else in the app. A title that has its own, different TMDB
+id never merges into another one just because the name and year match — see
+*Rename / fix year* above. The search looks in your
 local TMDB library (TMDB Library page) first when it is on, and only asks TMDB
 when that has nothing, so a name search works even without a TMDB key as long
 as the local library can answer it. Suggested TMDB matches are narrowed to
@@ -2427,7 +2445,9 @@ A provider's category or title says what language a movie or episode is
 supposed to be in, but the file itself can disagree. The **Language Mismatch
 Report** (sidebar → System) reads the language tags embedded in the audio of a
 few sources at a time and lists the ones that don't match what the catalog says.
-Nothing is changed until you decide; it is an audit, not an automatic fix.
+Nothing is changed until you decide; it is an audit, not an automatic fix. The
+report lists up to 1,000 real mismatches at a time; sources with no usable tag
+(those belong to **Unknown language review**) never use up that allowance.
 
 ![The Language Mismatch Report, with monitoring off, auto-clean off and nothing waiting for review](docs/screenshots/language-mismatch-report.png)
 
@@ -2444,10 +2464,10 @@ A check never changes playback by itself.
 - **No usable tag** — shown separately under **Unknown language review**, where you
   choose one of your enabled playback languages (your Primary Language is
   pre-selected) and confirm it. Rows can be selected in bulk: **Confirm selected as
-  XX** records one language for all of them in a single request (up to 250 at a
+  XX** records one language for all of them in a single request (up to 3,000 at a
   time), **Retry selected** queues them for another check, **Archive selected**
   archives the movie or series (the source itself is kept), and **Delete selected**
-  removes the sources. Each asks for confirmation first.
+  removes the sources, up to 250 at a time. Each asks for confirmation first.
 
 **Monitoring is off by default.** Press **Enable monitoring** to let the app check
 sources quietly in the background, or **Run one cycle now** to run a single batch.
@@ -2476,9 +2496,18 @@ connection is never pushed:
 be selected in bulk (shift-click selects a range):
 
 - **Apply language** — records the language found in the audio as the source's
-  language. The movie or series is not archived. When the audio carried several
-  languages and none is a clear single answer, the row shows a **Choose language**
-  list of the observed tags; pick one and use **Apply selected language**.
+  language. The movie or series is not archived. A row is proposed automatically
+  when the audio carries one language, or several of which only one is in your
+  enabled playback languages (for example Spanish and Turkish proposes Spanish).
+  When two or more enabled languages are present, the row shows a **Choose
+  language** list of just those; pick one and use **Apply selected language**.
+- **Apply XX to selected** — pick a language next to the button to record it on
+  every selected source whose audio contains it. Other selected rows are not
+  changed, stay selected and are counted in the summary.
+
+  ![Every pending row selected, with ES chosen next to "Apply ES to selected (6)"](docs/screenshots/language-apply-to-selected.jpg)
+
+  ![The summary after applying: 6 sources relabeled, 2 not changed and still selected](docs/screenshots/language-apply-result.jpg)
 - **Archive parent** — shown when every language found is outside your enabled
   playback languages. It sets the source to the language found, which hides that
   source, and archives the movie or series **only if no other source has a wanted
