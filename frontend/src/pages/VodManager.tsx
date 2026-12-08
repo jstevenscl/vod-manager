@@ -8306,8 +8306,11 @@ export default function VodManager({ activeTab, setActiveTab, dvrSubTab, setDvrS
     enabled:  false,  // scan on demand only -- this walks the whole pool, not something to run on every page load
   })
   const purgeOrphans = useMutation({
-    mutationFn: () => api.post('/vod/orphans/purge/'),
+    mutationFn: () => api.post('/vod/orphans/purge/').then((r) => r.data as { series_deleted: number; movies_deleted: number; episodes_deleted: number }),
     onSuccess: () => {
+      // The scan query is enabled:false, so invalidate alone never refetched and the old
+      // count stayed on screen after a purge; refetch it explicitly. 2026-12-08
+      orphansQuery.refetch()
       qc.invalidateQueries({ queryKey: ['vod-orphans'] })
       qc.invalidateQueries({ queryKey: ['vod-movies'] })
       qc.invalidateQueries({ queryKey: ['vod-series'] })
@@ -12727,6 +12730,14 @@ export default function VodManager({ activeTab, setActiveTab, dvrSubTab, setDvrS
             </>
           )}
         </div>
+        {purgeOrphans.isSuccess && !!purgeOrphans.data && (
+          <p className="text-sm text-foreground">
+            Deleted {purgeOrphans.data.series_deleted} series, {purgeOrphans.data.movies_deleted} movies, {purgeOrphans.data.episodes_deleted} episodes.
+          </p>
+        )}
+        {purgeOrphans.isError && (
+          <p className="text-sm text-foreground">The cleanup did not finish. Scan again to see what is left.</p>
+        )}
         {!!orphansQuery.data && (
           <div className="space-y-1.5">
             <div className="flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-xs shadow-sm">
