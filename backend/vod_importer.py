@@ -1719,15 +1719,27 @@ async def _enrich_one_series_source(
         # collapsing what used to be up to 3 separately-locked calls PER
         # EPISODE (add_episode, add_episode_source, set_episode_source_bitrate)
         # into one queued write for this whole source's episode list.
-        if write_queue is None:
-            await _to_thread(vod_db.enrich_series_episodes_batch, series_id, provider["id"], episode_items)
-        else:
-            done = asyncio.Event()
-            await write_queue.put({
-                "kind": "series", "series_id": series_id, "provider_id": provider["id"],
-                "episodes": episode_items, "done": done,
-            })
-            await done.wait()
+        # A save that could not get the database must not stamp the source as
+        # fetched. Not a provider failure, so none is recorded.
+        try:
+            if write_queue is None:
+                await _to_thread(vod_db.enrich_series_episodes_batch, series_id, provider["id"], episode_items)
+            else:
+                done = asyncio.Event()
+                item = {
+                    "kind": "series", "series_id": series_id, "provider_id": provider["id"],
+                    "episodes": episode_items, "done": done,
+                }
+                await write_queue.put(item)
+                await done.wait()
+                if item.get("error"):
+                    raise item["error"]
+        except sqlite3.OperationalError as exc:
+            logger.warning(
+                "[_enrich_one_series_source] episodes not saved for series_id=%s provider_id=%s, will fetch again: %s",
+                series_id, provider["id"], exc,
+            )
+            return {"fetched": False, "reason": "database busy, episodes not saved"}
 
     await fill_series_air_dates(series_id)
     await _to_thread(
@@ -1886,13 +1898,20 @@ async def _run_global_writer(queue: "asyncio.Queue") -> None:
         item = await queue.get()
         if item is None:
             return
-        if item["kind"] == "movie":
-            await _to_thread(vod_db.apply_movie_enrichment_batch, item["items"])
-        else:
-            await _to_thread(
-                vod_db.enrich_series_episodes_batch, item["series_id"], item["provider_id"], item["episodes"],
-            )
-        item["done"].set()
+        # One failed write must not stop the writer and leave every producer
+        # waiting; hand the error back to the one that queued it.
+        try:
+            if item["kind"] == "movie":
+                await _to_thread(vod_db.apply_movie_enrichment_batch, item["items"])
+            else:
+                await _to_thread(
+                    vod_db.enrich_series_episodes_batch, item["series_id"], item["provider_id"], item["episodes"],
+                )
+        except Exception as exc:
+            logger.exception("[vod_importer] %s batch write failed", item["kind"])
+            item["error"] = exc
+        finally:
+            item["done"].set()
 
 
 async def _enrich_one(
