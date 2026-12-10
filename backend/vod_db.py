@@ -7259,6 +7259,14 @@ def apply_movie_enrichment_batch(items: list[dict]) -> None:
     with _WRITE_LOCK:
         conn = _connect()
         try:
+            # Lock before reading: a read that upgrades to a write fails at once
+            # while another write is in progress, without waiting. If it stays
+            # busy, leave these unstamped so a later pass retries them.
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as exc:
+                logger.warning("[apply_movie_enrichment_batch] database busy, %s movies left pending: %s", len(items), exc)
+                return
             for item in items:
                 movie_id = item["movie_id"]
                 try:
@@ -10112,6 +10120,11 @@ def enrich_series_episodes_batch(series_id: int, provider_id: int, episodes: lis
     with _WRITE_LOCK:
         conn = _connect()
         try:
+            # Take the write lock before reading. A read that upgrades to a
+            # write fails at once ("database is locked") without waiting, which
+            # skipped every episode of a show. This waits, and raises if it
+            # still cannot write, so the show is fetched again.
+            conn.execute("BEGIN IMMEDIATE")
             for ep in episodes:
                 try:
                     with _item_savepoint(conn):
