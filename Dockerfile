@@ -26,6 +26,9 @@ ENV GIT_SHA=$GIT_SHA
 ENV GIT_REF=$GIT_REF
 
 ENV PYTHONUNBUFFERED=1
+# glibc keeps a malloc arena per thread and holds on to freed pages; with ~40
+# threads that left gigabytes resident on a large catalog. Cap the arenas.
+ENV MALLOC_ARENA_MAX=2
 
 EXPOSE 8282
 
