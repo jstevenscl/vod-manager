@@ -542,16 +542,33 @@ async def language_trickle_once(target: dict | None = None) -> dict:
         # The report treats any multi-track result or a changed single-track
         # result as needing review unless the configured language is present.
         mismatch = bool(observed and not auto_approved and observed != [configured])
+        relabeled = None
+        if mismatch:
+            # A wanted language in the audio is settled, not reviewed. MULTI audio under a
+            # wanted label contradicts nothing, so the label stays.
+            if await asyncio.to_thread(vod_db.auto_approve_multi_audio,
+                                       target["kind"], target["source_id"], observed):
+                auto_approved, mismatch = True, False
+            else:
+                relabeled = await asyncio.to_thread(
+                    vod_db.auto_apply_wanted_language, target["kind"], target["source_id"], observed)
+                if relabeled:
+                    mismatch = False
+            if relabeled and target["kind"] == "episode":
+                await asyncio.to_thread(vod_db.plan_episode_language_check, target["source_id"])
         wanted_match = bool(observed and all(any(_configured_present(w, [o]) for w in wanted) for o in observed))
         if auto_approved:
             await asyncio.to_thread(vod_db.auto_approve_language_probe_source,
                                     target["kind"], target["source_id"], observed)
+            if target["kind"] == "episode":
+                # Cover the rest of this feed straight away.
+                await asyncio.to_thread(vod_db.plan_episode_language_check, target["source_id"])
         await asyncio.to_thread(vod_db.record_language_probe_run,
                                 target["kind"], target["source_id"], target.get("provider_id"),
-                                "auto_approved" if auto_approved else result.get("status") or "observed",
+                                "auto_approved" if auto_approved else "auto_relabeled" if relabeled else result.get("status") or "observed",
                                 configured, observed,
                                 wanted, mismatch, wanted_match, result.get("error"))
-        if result.get("mismatch"):
+        if result.get("mismatch") and not (relabeled or auto_approved):
             import notices
             if not await asyncio.to_thread(vod_db.has_open_notice_kind, "language_mismatch"):
                 await asyncio.to_thread(
@@ -617,6 +634,22 @@ def language_trickle_status() -> dict:
     }
 
 
+def _first_episode_targets(targets: list[dict]) -> list[dict]:
+    """Swap each episode for the one that can settle its feed and drop the ones already settled."""
+    planned, seen = [], set()
+    for target in targets:
+        if target["kind"] == "episode":
+            source_id = vod_db.plan_episode_language_check(target["source_id"])
+            if source_id is None:
+                continue
+            target = {**target, "source_id": source_id}
+        key = (target["kind"], target["source_id"])
+        if key not in seen:
+            seen.add(key)
+            planned.append(target)
+    return planned
+
+
 async def run_language_trickle_cycle() -> dict:
     """Run one bounded manual/scheduled cycle without bypassing any gates."""
     settings = config.get_language_trickle_settings()
@@ -626,6 +659,7 @@ async def run_language_trickle_cycle() -> dict:
         vod_db.next_language_probe_targets,
         settings["language_trickle_probes_per_cycle"], False,
     )
+    targets = await asyncio.to_thread(_first_episode_targets, targets)
     states = {
         p["provider_id"]: p for p in await asyncio.to_thread(
             vod_db.language_probe_provider_states,

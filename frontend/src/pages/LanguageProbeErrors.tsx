@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowLeft, Check, Loader2, RefreshCw, RotateCcw, Trash2 } from 'lucide-react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import api from '@/lib/api'
@@ -35,13 +35,15 @@ export default function LanguageProbeErrors() {
     queryFn: () => api.get('/vod/language-mismatch-report/').then((r) => r.data),
     refetchInterval: 30_000,
   })
+  const bulkRunning = useRef(false)
   const action = useMutation({
     mutationFn: ({ row, value }: { row: ProbeError; value: 'approve' | 'retry' | 'delete' }) => api.post(`/vod/language-probe-errors/${row.kind}/${row.source_id}/action/`, { action: value }).then((r) => r.data),
     onSuccess: (result) => {
+      if (bulkRunning.current) return
       notify(result.action === 'deleted' ? 'Source deleted.' : result.action === 'approved' ? 'Manual review approved; source marked checked.' : 'Source returned to the probe queue.')
       qc.invalidateQueries({ queryKey: ['language-mismatch-report'] })
     },
-    onError: (e: any) => notify(e?.response?.data?.detail ?? 'Could not update the probe issue.'),
+    onError: (e: any) => { if (!bulkRunning.current) notify(e?.response?.data?.detail ?? 'Could not update the probe issue.') },
   })
   const errors = report.data?.errors ?? []
   const deferred = errors.filter((row) => !row.quarantined)
@@ -57,9 +59,23 @@ export default function LanguageProbeErrors() {
     const targets = errors.filter((row) => selected.has(rowKey(row)))
     if (!targets.length) { notify('No probe issues are selected.'); return }
     if (value === 'delete' && !window.confirm(`Delete ${targets.length} selected source${targets.length === 1 ? '' : 's'}? This cannot be undone.`)) return
-    for (const row of targets) await action.mutateAsync({ row, value })
-    setSelected(new Set())
-    setSelectionAnchor(null)
+    // Reload the report once at the end, not after every row: each reload is a heavy query.
+    bulkRunning.current = true
+    let done = 0
+    try {
+      for (const row of targets) {
+        await action.mutateAsync({ row, value })
+        done += 1
+      }
+      setSelected(new Set())
+      setSelectionAnchor(null)
+    } catch (e: any) {
+      notify(e?.response?.data?.detail ?? 'Could not update the probe issue.')
+    } finally {
+      bulkRunning.current = false
+      notify(`${done} of ${targets.length} sources updated.`)
+      qc.invalidateQueries({ queryKey: ['language-mismatch-report'] })
+    }
   }
   const toggleRowSelection = (row: ProbeError, event: React.ChangeEvent<HTMLInputElement>) => {
     const id = rowKey(row)

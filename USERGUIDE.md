@@ -2451,6 +2451,21 @@ report lists up to 1,000 real mismatches at a time; sources with no usable tag
 
 ![The Language Mismatch Report, with monitoring off, auto-clean off and nothing waiting for review](docs/screenshots/language-mismatch-report.png)
 
+**Shows are checked by their first episode.** For each show on each provider,
+the first episode is opened. If it confirms a language you want, the rest of that
+show's episodes on that provider, including new seasons, are given the same
+language and approved without being downloaded, and read **(from first
+episode)**. Movies are always checked one by one.
+
+**A wanted language in the audio is settled for you.** When the audio holds a
+language you want but the provider labelled the source differently, the label is
+changed to that language and approved, exactly as if you had clicked Apply. Your
+primary language wins when several wanted languages are present. Audio tagged
+MULTI under a label you already want keeps that label, since it does not name
+the languages and so cannot contradict it. Only audio with
+no wanted language is listed here for your decision, and untagged audio goes to
+Unknown Language.
+
 **How a check works.** The app reads only the first small chunk of a source's
 stream (not the whole file), saves it to a temporary file and runs `ffprobe` on
 it to read the audio tracks' language tags. One source can also be checked by
