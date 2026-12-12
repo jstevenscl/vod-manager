@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 import re
 import unicodedata
 from datetime import datetime, timedelta, timezone
@@ -65,6 +66,7 @@ import apply_exclusions_job
 import arr_client
 import arr_handoff
 import library_presence
+import coalesce
 import config
 import notices
 import auto_episode_titles
@@ -4358,11 +4360,25 @@ async def check_source_language(body: SourceLanguageProbeRequest):
         raise HTTPException(429 if exc.retry_after else 400, detail=str(exc), headers=headers)
 
 
-@router.get("/language-mismatch-report/", dependencies=_GUARDS)
-async def language_mismatch_report():
+# The history totals scan every probe run and only feed dashboard figures, so
+# one result serves a minute of review clicking.
+_LANGUAGE_STATS_TTL = 60
+_language_stats_cache: dict = {"key": None, "at": 0.0, "stats": None}
+
+
+async def _language_audit_stats() -> dict:
+    key = (str(vod_db.DB_PATH), tuple(sorted(config.get_enabled_languages())))
+    cached = _language_stats_cache
+    if cached["key"] != key or time.monotonic() - cached["at"] >= _LANGUAGE_STATS_TTL:
+        stats = await asyncio.to_thread(vod_db.language_audit_stats)
+        cached.update(key=key, at=time.monotonic(), stats=stats)
+    return dict(cached["stats"])
+
+
+async def _build_language_mismatch_report() -> dict:
     report = await asyncio.to_thread(vod_db.list_language_mismatches)
     report["trickle"] = vod_probe.language_trickle_status()
-    report["stats"] = await asyncio.to_thread(vod_db.language_audit_stats)
+    report["stats"] = await _language_audit_stats()
     report["errors"] = await asyncio.to_thread(vod_db.list_language_probe_errors)
     report["capacity_holds"] = await asyncio.to_thread(vod_db.list_language_probe_capacity_holds)
     # The backlog card represents actual actionable mismatch rows, not every
@@ -4379,6 +4395,16 @@ async def language_mismatch_report():
             if notice.get("kind") == "language_mismatch":
                 await asyncio.to_thread(notices.acknowledge, notice["id"])
     return report
+
+
+# Review clicks and polling used to stack full rebuilds side by side; requests
+# that arrive together now share one build.
+_language_report = coalesce.Coalescer(_build_language_mismatch_report)
+
+
+@router.get("/language-mismatch-report/", dependencies=_GUARDS)
+async def language_mismatch_report():
+    return await _language_report.get()
 
 
 @router.get("/language-unknown-report/", dependencies=_GUARDS)

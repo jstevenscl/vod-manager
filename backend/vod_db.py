@@ -1559,6 +1559,13 @@ def _migrate(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_series_metadata_review_flag ON series(id) WHERE review_excluded=0 AND needs_year_review=1")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_series_metadata_review_missing ON series(id) WHERE review_excluded=0 AND tmdb_id IS NULL AND year IS NULL")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_series_metadata_review_no_tmdb ON series(id) WHERE review_excluded=0 AND tmdb_id IS NULL")
+    # The language review report only needs the few sources awaiting a decision
+    # or in error; without these partial indexes it scans every source.
+    for table, parent in (("movie_sources", "movie_id"), ("episode_sources", "episode_id")):
+        conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_lang_pending ON {table}({parent}) "
+                     "WHERE language_probe_status='observed' AND language_probe_decision IS NULL")
+        conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_lang_error ON {table}({parent}) "
+                     "WHERE language_probe_status='error'")
     # Heal movies enriched before _release_year_fields existed: held and
     # yearless although TMDB already gave a release date. Archived rows are
     # included so they show their year and a restored card comes back fixed.
@@ -7945,7 +7952,9 @@ def set_source_language_probe(kind: str, source_id: int, languages: list[str] | 
     try:
         conn.execute(
             f"""UPDATE {table}
-                SET language_probe_languages=?, language_probe_status=?,
+                SET language_probe_decision=CASE WHEN language_probe_method='{INHERITED_LANGUAGE_METHOD}'
+                        THEN NULL ELSE language_probe_decision END,
+                    language_probe_languages=?, language_probe_status=?,
                     language_probe_error=?, language_probe_method=?,
                     language_probe_confidence=?, language_probed_at=?
                 WHERE id=?""",
@@ -7988,6 +7997,149 @@ def _enabled_spelling(code: str | None, enabled) -> str | None:
         if canonical_language(e) == target:
             return e
     return code
+
+
+INHERITED_LANGUAGE_METHOD = "inherited_first_episode"
+
+
+def choose_wanted_language(observed) -> str | None:
+    """The wanted language to record for these audio tags: the primary one if
+    present, otherwise the first other wanted language, otherwise None."""
+    usable = [tag for tag in observed or [] if tag and tag != "UNKNOWN"]
+    enabled = list(get_enabled_languages())
+    primary = get_primary_language()
+    for code in [primary, *[e for e in enabled if e != primary]]:
+        if code in enabled and languages_match(code, usable):
+            return _enabled_spelling(code, enabled)
+    return None
+
+
+def _audio_supports_label(label, tags) -> bool:
+    """True when the audio tags contain the label's language, or say "multiple
+    languages" (MULTI) without naming them, which cannot contradict the label."""
+    return languages_match(label, tags) or any(canonical_language(tag) == "MULTI" for tag in tags or [])
+
+
+def auto_approve_multi_audio(kind: str, source_id: int, observed) -> bool:
+    """Approve a source whose audio is tagged MULTI when its label is already a
+    wanted language: the file claims several tracks without naming them, so
+    nothing contradicts the label and there is nothing for a person to decide."""
+    table = "movie_sources" if kind == "movie" else "episode_sources"
+    usable = [tag for tag in observed or [] if tag and tag != "UNKNOWN"]
+    if not any(canonical_language(tag) == "MULTI" for tag in usable):
+        return False
+    now = _now()
+    with _WRITE_LOCK:
+        conn = _connect()
+        try:
+            row = conn.execute(f"SELECT language FROM {table} WHERE id=?", (source_id,)).fetchone()
+            if not row or not any(languages_match(row["language"], [w]) for w in get_enabled_languages()):
+                return False
+            conn.execute(
+                f"""UPDATE {table}
+                    SET language_probe_status='auto_approved', language_probe_decision='approved',
+                        language_probe_decided_at=?, language_probe_method='auto_approved_multi_audio',
+                        language_probe_error=NULL, language_probe_failures=0,
+                        language_probe_last_failed_at=NULL, language_probe_quarantined_at=NULL
+                    WHERE id=?""",
+                (now, source_id))
+            _commit_with_retry(conn)
+            return True
+        finally:
+            conn.close()
+
+
+def auto_apply_wanted_language(kind: str, source_id: int, observed) -> str | None:
+    """Record a wanted language found in the audio when the source is labelled
+    otherwise, exactly as a person approving the mismatch would. Returns the
+    language recorded, or None when nothing was applied."""
+    language = choose_wanted_language(observed)
+    if not language:
+        return None
+    try:
+        result = decide_language_mismatch(kind, source_id, "approved", language)
+    except ValueError:
+        return None
+    return language if result.get("applied") else None
+
+
+def plan_episode_language_check(source_id: int) -> int | None:
+    """Which episode source the audit should open in place of ``source_id``.
+
+    A "feed" is one show from one provider under one provider category (or one
+    configured language when there is no category). Once an episode of the feed
+    has been checked and its language approved, every waiting episode of the
+    feed is given the same wanted language and approved without being opened,
+    and None is returned for them. Anything other than a confirmed wanted
+    language leaves checking as it was: the earliest waiting episode is checked
+    first, and the rest follow once it is settled.
+    """
+    conn = _connect()
+    try:
+        feed = [dict(row) for row in conn.execute("""
+            SELECT es.id, es.language, es.language_probe_languages AS tags,
+                   es.language_probe_method AS method, es.language_probed_at AS probed_at,
+                   es.language_probe_decision AS decision,
+                   es.language_probe_quarantined_at AS quarantined_at,
+                   COALESCE(es.language_probe_failures, 0) AS failures
+            FROM episode_sources target
+            JOIN episodes te ON te.id=target.episode_id
+            JOIN episodes e ON e.series_id=te.series_id
+            JOIN episode_sources es ON es.episode_id=e.id AND es.provider_id=target.provider_id
+                 AND es.provider_category_name IS target.provider_category_name
+                 AND (target.provider_category_name IS NOT NULL OR es.language IS target.language)
+            WHERE target.id=?
+            ORDER BY COALESCE(e.season_number, 0)=0, e.season_number, e.episode_number, es.id
+        """, (source_id,)).fetchall()]
+    finally:
+        conn.close()
+    target = next((row for row in feed if row["id"] == source_id), None)
+    if not target:
+        return source_id
+
+    def usable(row):
+        try:
+            return [tag for tag in json.loads(row["tags"] or "[]") if tag != "UNKNOWN"]
+        except (TypeError, ValueError):
+            return []
+
+    checked = [row for row in feed if row["probed_at"] and row["method"] != INHERITED_LANGUAGE_METHOD]
+    waiting = [row for row in feed
+               if not row["probed_at"] and row["decision"] is None and not row["quarantined_at"]]
+    if not checked:
+        if not any(languages_match(target["language"], [wanted]) for wanted in get_enabled_languages()):
+            return source_id
+        first = next((row for row in waiting if not row["failures"]), None)
+        return first["id"] if first else source_id
+    anchor = checked[0]
+    language = anchor["language"]
+    wanted_now = any(languages_match(language, [wanted]) for wanted in get_enabled_languages())
+    if anchor["decision"] != "approved" or not wanted_now or not _audio_supports_label(language, usable(anchor)):
+        return source_id
+    for row in checked:
+        tags = usable(row)
+        if row["decision"] == "rejected" or (tags and not _audio_supports_label(language, tags)):
+            return source_id
+    settled = bool(target["probed_at"]) or any(row["id"] == source_id for row in waiting)
+    if not waiting:
+        return None if settled else source_id
+    now = _now()
+    stamped = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+    with _WRITE_LOCK:
+        conn = _connect()
+        try:
+            conn.executemany(
+                """UPDATE episode_sources
+                   SET language=?, language_probe_languages=?, language_probe_status='auto_approved',
+                       language_probe_decision='approved', language_probe_decided_at=?,
+                       language_probe_method=?, language_probe_confidence='inherited',
+                       language_probed_at=?, language_probe_error=NULL
+                   WHERE id=? AND language_probed_at IS NULL AND language_probe_decision IS NULL""",
+                [(language, anchor["tags"], now, INHERITED_LANGUAGE_METHOD, stamped, row["id"]) for row in waiting])
+            _commit_with_retry(conn)
+        finally:
+            conn.close()
+    return None if settled else source_id
 
 
 def auto_approve_language_probe_source(kind: str, source_id: int, languages: list[str]) -> None:
